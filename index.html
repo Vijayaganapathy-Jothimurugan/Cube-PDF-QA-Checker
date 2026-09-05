@@ -450,6 +450,8 @@ header .sub{opacity:.9;margin-top:4px;font-size:12px}
 .row-repl .dcode.right{background:#e6ffec}
 .inl-del{background: rgba(207,34,46,.18); border-radius:6px; padding:0 2px}
 .inl-add{background: rgba(26,127,55,.18); border-radius:6px; padding:0 2px}
+.inline-footnotes{margin-top:10px; padding-top:8px; border-top:1px dashed var(--border); }
+.inline-footnotes-label{font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.03em; margin-bottom:6px;}
 /* ===================== Structure content highlights ===================== */
 .hl-add{background: rgba(26,127,55,.22); border-radius:6px; padding:0 2px}
 .hl-del{background: rgba(207,34,46,.18); border-radius:6px; padding:0 2px; text-decoration: line-through}
@@ -812,7 +814,7 @@ function pushAll(dst, src){
 }
 
 function normalize(s){
-  return (s ?? "").replace(/\\s+/g," ").trim().toLowerCase();
+  return (s ?? "").replace(/\s+/g," ").trim().toLowerCase();
 }
 
 /* ============================================================================
@@ -908,7 +910,7 @@ function parseXml(xmlText){
   const perr = doc.querySelector("parsererror");
   if(perr){
     const msg = perr.textContent || "XML parse error";
-    throw new Error(msg.replace(/\\s+/g," ").trim());
+    throw new Error(msg.replace(/\s+/g," ").trim());
   }
   return doc;
 }
@@ -976,10 +978,104 @@ function replaceFootnoteRefs(container){
   container.querySelectorAll("footnote").forEach(el=>el.remove());
 }
 
+function replaceUrlFootnoteRefs(container){
+  // Alternate schema: <url link="....#ftn_7"><sup>7)</sup></url> used instead of <footnoteref>.
+  // Convert to the same stable [fn] marker so UUID/number formatting differences
+  // between old/new exports don't show up as false content changes.
+  container.querySelectorAll("url").forEach(el=>{
+    const link = el.getAttribute("link") || el.getAttribute("href") || "";
+    const m = link.match(/#ftn_(\w+)/i);
+    if(!m){
+      // Not a footnote-style url — leave it alone (just unwrap the non-standard tag)
+      return;
+    }
+    const fid = "ftn_" + m[1];
+    const sup = document.createElement("sup");
+    sup.className = "fnref";
+    sup.textContent = "[fn]";
+    sup.title = "Footnote";
+    sup.setAttribute("data-fid", fid);
+    sup.style.cursor = "pointer";
+    el.replaceWith(sup);
+  });
+}
+
+function normalizeSuperscriptDigits(s){
+  // Some source XML uses Unicode superscript digits (e.g. "⁹)" instead of "9)") for footnote
+  // markers — normalize them so footnote-number matching isn't broken by this quirk.
+  const map = {"⁰":"0","¹":"1","²":"2","³":"3","⁴":"4","⁵":"5","⁶":"6","⁷":"7","⁸":"8","⁹":"9"};
+  return String(s||"").replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g, ch => map[ch] || ch);
+}
+
+function getFtnRefNumbers(xmlEl){
+  // Collect the set of footnote numbers referenced via the alternate <url link="#ftn_N"> schema
+  // within a given XML element (used to reliably detect trailing footnote-definition paragraphs).
+  const nums = new Set();
+  if(!xmlEl || !xmlEl.querySelectorAll) return nums;
+  xmlEl.querySelectorAll("url").forEach(u=>{
+    const link = u.getAttribute("link") || u.getAttribute("href") || "";
+    const m = link.match(/#ftn_(\w+)/i);
+    if(m) nums.add(m[1]);
+  });
+  return nums;
+}
+
+function detectTrailingFootnoteDefs(htmlEl, globalRefNums){
+  // Some XML exports (alternate schema) don't wrap footnote definitions in <footnote>,
+  // they just append plain "<p>N) text</p>" paragraphs after the real body content.
+  // We detect a maximal *trailing* run of such paragraphs whose numbers correspond to
+  // footnote numbers referenced somewhere in the document (via <url link="#ftn_N">) —
+  // definitions and references are often in completely different sections
+  // (e.g. footnote 1 cited on the title page, but all definitions dumped in the final article).
+  //
+  // To avoid mistaking an ordinary numbered list (e.g. "Do zadan nalezy: 1) ...; 2) ...")
+  // for a footnote dump just because it happens to start at 1, we only enable the sweep
+  // for a block that itself contains at least one genuine inline footnote citation
+  // (<url link="#ftn_N">) — the reliable signal that this section is footnote-related.
+  const result = {defs: [], defEls: new Set()};
+  if(!htmlEl) return result;
+  if(!globalRefNums || !globalRefNums.size) return result;
+
+  const localRefNums = getFtnRefNumbers(htmlEl);
+  if(!localRefNums.size) return result;
+
+  const children = [...htmlEl.childNodes].filter(c=>c.nodeType===1);
+  const defs = [];
+
+  for(let i=children.length-1;i>=0;i--){
+    const el = children[i];
+    if(!el.tagName || el.tagName.toLowerCase() !== "p") break;
+    const raw = normalizeSuperscriptDigits((el.textContent || "").replace(/\s+/g," ").trim());
+    const m = raw.match(/^(\w{1,4})\)\s*(.*)$/s);
+    if(!m) break;
+    const num = m[1];
+    if(!globalRefNums.has(num)) break;
+    defs.unshift({num, text: m[2].trim(), _el: el});
+  }
+
+  defs.forEach(d=> result.defEls.add(d._el));
+  result.defs = defs;
+  return result;
+}
+
+function extractFootnoteRefsFromNode(xmlEl, path, out){
+  // Collect BOTH classic <footnoteref fid="..."> and alternate <url link="#ftn_N"> references.
+  if(!xmlEl || !xmlEl.querySelectorAll) return;
+  xmlEl.querySelectorAll("footnoteref").forEach(r=>{
+    const fid = r.getAttribute("fid") || "";
+    if(fid) out.push({fid, path});
+  });
+  xmlEl.querySelectorAll("url").forEach(u=>{
+    const link = u.getAttribute("link") || u.getAttribute("href") || "";
+    const m = link.match(/#ftn_(\w+)/i);
+    if(m) out.push({fid: "ftn_" + m[1], path});
+  });
+}
+
 function extractTextLinesFromXmlNode(node, lines, ctx){
   // ctx: {inTable:boolean}
   if(node.nodeType === 3){
-    const t = node.nodeValue.replace(/\\s+/g," ");
+    const t = node.nodeValue.replace(/\s+/g," ");
     if(t.trim()){
       if(lines.length === 0) lines.push(t.trim());
       else lines[lines.length-1] += t;
@@ -997,6 +1093,18 @@ function extractTextLinesFromXmlNode(node, lines, ctx){
     if(lines.length === 0) lines.push(marker);
     else lines[lines.length-1] += " " + marker;
     return;
+  }
+
+  if(tag === "url"){
+    // Alternate footnote-reference schema: <url link="...#ftn_7"><sup>7)</sup></url>
+    const link = node.getAttribute("link") || node.getAttribute("href") || "";
+    if(/#ftn_\w+/i.test(link)){
+      const marker = "[fn]";
+      if(lines.length === 0) lines.push(marker);
+      else lines[lines.length-1] += " " + marker;
+      return;
+    }
+    // Non-footnote url — fall through to default child walk below
   }
 
   if(tag === "br"){
@@ -1028,7 +1136,7 @@ function extractTextLinesFromXmlNode(node, lines, ctx){
     cells.forEach(cell=>{
       const tmpLines = [];
       for(const ch of cell.childNodes) extractTextLinesFromXmlNode(ch, tmpLines, ctx);
-      const one = tmpLines.join(" ").replace(/\\s+/g," ").trim();
+      const one = tmpLines.join(" ").replace(/\s+/g," ").trim();
       if(one) cellTexts.push(one);
     });
     if(cellTexts.length){
@@ -1062,6 +1170,40 @@ function extractTextLinesFromXmlNode(node, lines, ctx){
   for(const ch of node.childNodes) extractTextLinesFromXmlNode(ch, lines, ctx);
 }
 
+function unitTextFromNode(node){
+  const lines = [];
+  extractTextLinesFromXmlNode(node, lines, {});
+  return lines.join(" ").replace(/\s+/g," ").trim();
+}
+
+function buildParagraphUnits(htmlEl, excludeEls){
+  // One "unit" per direct block-level child of <html> (p / li / h# / div / section / blockquote / table),
+  // each carrying its own stable id (when present in the source XML) so we can later map
+  // precise word-level diff highlights back onto the exact rendered DOM node.
+  const units = [];
+  if(!htmlEl) return units;
+  for(const ch of htmlEl.childNodes){
+    if(ch.nodeType !== 1) continue;
+    if(excludeEls && excludeEls.has(ch)) continue;
+    const id = ch.getAttribute ? (ch.getAttribute("id") || "") : "";
+    const text = unitTextFromNode(ch);
+    if(!text) continue;
+    units.push({id, text});
+  }
+  return units;
+}
+
+function xmlChildrenToStringFiltered(xmlEl, excludeEls){
+  if(!xmlEl) return "";
+  const ser = new XMLSerializer();
+  let s = "";
+  for(const ch of xmlEl.childNodes){
+    if(excludeEls && excludeEls.has(ch)) continue;
+    s += ser.serializeToString(ch);
+  }
+  return s;
+}
+
 function parseDoc(xmlText){
   const doc = parseXml(xmlText);
   const body = doc.querySelector("body") || doc.documentElement;
@@ -1072,6 +1214,26 @@ function parseDoc(xmlText){
   const footnoteRefs = [];
   const imageSrcs = [];
 
+  // Cross-check metadata some XML exports embed to mark explicitly-removed content
+  // relative to a prior version (redline-style exports). When present, this lets us
+  // avoid accidentally re-matching a genuinely-removed old node to an unrelated new one.
+  const explicitRemovedLevelIds = new Set();
+  doc.querySelectorAll("removed_level").forEach(el=>{
+    const id = el.getAttribute("id");
+    if(id) explicitRemovedLevelIds.add(id);
+  });
+  const explicitRemovedParagraphIds = new Set();
+  doc.querySelectorAll("removed_paragraphs > p").forEach(el=>{
+    const id = el.getAttribute("id");
+    if(id) explicitRemovedParagraphIds.add(id);
+  });
+
+  // Footnote references (alternate "<url link='#ftn_N'>" schema) can live in a totally
+  // different section of the document than the footnote *definitions* they point to
+  // (e.g. footnote 1 cited on the title page, definitions dumped in the final article).
+  // So this must be scanned document-wide, not per-level.
+  const globalFtnRefNums = getFtnRefNumbers(doc);
+
   function walk(levelEl, depth, parentPath, indexInParent){
     const id = levelEl.getAttribute("id") || "";
     const num = levelEl.getAttribute("num") || "";
@@ -1080,13 +1242,17 @@ function parseDoc(xmlText){
     const path = parentPath ? (parentPath + "/" + (num ? num : ("#"+indexInParent)) + " " + title) : ((num ? num : ("#"+indexInParent)) + " " + title);
 
     const htmlEl = directChildrenByTag(levelEl, "html")[0] || null;
-    const rawHtmlXml = htmlEl ? xmlChildrenToString(htmlEl) : "";
+
+    // Detect alternate-schema trailing footnote-definition paragraphs (see detectTrailingFootnoteDefs)
+    const altFn = detectTrailingFootnoteDefs(htmlEl, globalFtnRefNums);
+
+    const rawHtmlXml = htmlEl ? xmlChildrenToStringFiltered(htmlEl, altFn.defEls) : "";
     // Footnotes as direct children (common) OR nested somewhere under level
     const footnoteEls = [...levelEl.querySelectorAll("footnote")].filter(fn => fn.closest("level") === levelEl);
     const footnotes = [];
     footnoteEls.forEach(fn=>{
       const fid = fn.getAttribute("id") || fn.getAttribute("fid") || "";
-      const ftext = (fn.textContent || "").replace(/\\s+/g," ").trim();
+      const ftext = (fn.textContent || "").replace(/\s+/g," ").trim();
       if(fid){
         footnotes.push({id: fid, text: ftext});
         // global map (track duplicates separately in validation)
@@ -1095,13 +1261,17 @@ function parseDoc(xmlText){
       }
     });
 
-    // Collect footnote refs and images inside html
+    // Alternate-schema footnote definitions detected above (plain trailing "N) text" paragraphs)
+    altFn.defs.forEach(d=>{
+      const fid = "ftn_" + d.num;
+      footnotes.push({id: fid, text: d.text});
+      if(!footnotesById.has(fid)) footnotesById.set(fid, []);
+      footnotesById.get(fid).push({path, text: d.text});
+    });
+
+    // Collect footnote refs and images inside html (both classic + alternate schema)
     if(htmlEl){
-      const refs = htmlEl.querySelectorAll("footnoteref");
-      refs.forEach(r=>{
-        const fid = r.getAttribute("fid") || "";
-        if(fid) footnoteRefs.push({fid, path});
-      });
+      extractFootnoteRefsFromNode(htmlEl, path, footnoteRefs);
       const imgs = htmlEl.querySelectorAll("img");
       imgs.forEach(img=>{
         const src = img.getAttribute("src") || img.getAttribute("data-src") || img.getAttribute("href") || img.getAttribute("base64") || "";
@@ -1115,25 +1285,30 @@ function parseDoc(xmlText){
       const tmp = document.createElement("div");
       tmp.innerHTML = sanitizeHtml(rawHtmlXml);
       replaceFootnoteRefs(tmp);
+      replaceUrlFootnoteRefs(tmp);
       displayHtml = tmp.innerHTML;
     }
 
-    // Build text lines for diff (readable, not tags)
+    // Build text lines for diff (readable, not tags) — excludes alt-schema footnote defs
     const textLines = [];
     if(htmlEl){
       for(const ch of htmlEl.childNodes){
+        if(altFn.defEls.has(ch)) continue;
         extractTextLinesFromXmlNode(ch, textLines, {});
       }
     }
     // clean lines
     const cleanedLines = textLines
-      .map(l => (l ?? "").replace(/\\s+$/g,"").replace(/^\\s+/g,""))
+      .map(l => (l ?? "").replace(/\s+$/g,"").replace(/^\s+/g,""))
       .filter((l, idx, arr) => {
         // keep blank lines but collapse multiple consecutive blanks
         if(l !== "") return true;
         if(idx === 0) return false;
         return arr[idx-1] !== "";
       });
+
+    // Paragraph-level units (id + own text) — used for precise, per-paragraph diff highlighting
+    const paragraphUnits = htmlEl ? buildParagraphUnits(htmlEl, altFn.defEls) : [];
 
     // Footnotes lines (always include for diff; user can toggle)
     const footnoteLines = footnotes.map(fn => `Footnote: ${fn.text}`);
@@ -1142,6 +1317,7 @@ function parseDoc(xmlText){
       id, num, title, depth, path,
       displayHtml,
       textLines: cleanedLines,
+      paragraphUnits,
       footnoteLines,
       footnotes,
       children: [],
@@ -1161,25 +1337,57 @@ function parseDoc(xmlText){
 
   const tree = topLevels.map((lv, i)=> walk(lv, 0, "", i+1));
 
-  return {doc, tree, flat, footnotesById, footnoteRefs, imageSrcs};
+  return {doc, tree, flat, footnotesById, footnoteRefs, imageSrcs, explicitRemovedLevelIds, explicitRemovedParagraphIds};
 }
 
 /* ============================================================================
-   MATCHING OLD vs NEW (id first, then num+title+depth)
+   MATCHING OLD vs NEW (id first, then a robust number-label key, then legacy key)
 ============================================================================ */
+function extractNumberLabel(title){
+  const t = String(title||"");
+  const m = t.match(/(\d+[a-zA-Z]{0,2})/);
+  return m ? m[1].toLowerCase() : "";
+}
+
+function extractLeadingWord(title){
+  const t = String(title||"").trim().toLowerCase();
+  let m;
+  try{ m = t.match(/^\p{L}+/u); }catch(_e){ m = t.match(/^[a-ząćęłńóśźż]+/i); }
+  return m ? m[0] : "";
+}
+
 function fallbackKey(node){
+  // Primary: depth + leading word (e.g. "art"/"rozdzia\u0142") + first number-like token from the title.
+  // This is robust to minor title decoration changes (e.g. an appended "(pomini\u0119ty)" annotation)
+  // and to XML "num" attributes that are not stable article/section identifiers.
+  const label = extractNumberLabel(node.title);
+  const typeWord = extractLeadingWord(node.title);
+  if(label){
+    return `n|d${node.depth}|${typeWord}|${label}`;
+  }
+  // Fallback for untitled / non-numbered sections: legacy behavior
+  return `l|d${node.depth}|${normalize(node.num)}|${normalize(node.title)}`;
+}
+
+function legacyKey(node){
   return `d${node.depth}|${normalize(node.num)}|${normalize(node.title)}`;
 }
 
-function matchDocs(oldFlat, newFlat){
+function matchDocs(oldFlat, newFlat, explicitRemovedLevelIds){
+  const removedIds = explicitRemovedLevelIds || new Set();
+
   const newById = new Map();
   const newByKey = new Map();
+  const newByLegacyKey = new Map();
 
   newFlat.forEach((n, i)=>{
     if(n.id) newById.set(n.id, i);
     const k = fallbackKey(n);
     if(!newByKey.has(k)) newByKey.set(k, []);
     newByKey.get(k).push(i);
+    const lk = legacyKey(n);
+    if(!newByLegacyKey.has(lk)) newByLegacyKey.set(lk, []);
+    newByLegacyKey.get(lk).push(i);
   });
 
   const matchedNew = new Set();
@@ -1190,11 +1398,20 @@ function matchDocs(oldFlat, newFlat){
 
     if(o.id && newById.has(o.id) && !matchedNew.has(newById.get(o.id))){
       ni = newById.get(o.id);
-    } else {
+    } else if(!removedIds.has(o.id)){
+      // Only attempt fuzzy/fallback matching when this old node hasn't been
+      // explicitly declared "removed" by the source XML's own redline metadata.
       const k = fallbackKey(o);
       const arr = newByKey.get(k) || [];
       while(arr.length && matchedNew.has(arr[0])) arr.shift();
-      if(arr.length) ni = arr.shift();
+      if(arr.length){
+        ni = arr.shift();
+      } else {
+        const lk = legacyKey(o);
+        const arr2 = newByLegacyKey.get(lk) || [];
+        while(arr2.length && matchedNew.has(arr2[0])) arr2.shift();
+        if(arr2.length) ni = arr2.shift();
+      }
     }
 
     if(ni !== null && ni !== undefined){
@@ -1226,7 +1443,7 @@ function computeStatuses(oldDoc, newDoc, matchInfo){
     }else{
       const n = newDoc.flat[ni];
       const titleChanged = o.title.trim() !== n.title.trim();
-      const contentChanged = (o.textLines.join("\\n") !== n.textLines.join("\\n")) || (o.footnoteLines.join("\\n") !== n.footnoteLines.join("\\n"));
+      const contentChanged = (o.textLines.join("\n") !== n.textLines.join("\n")) || (o.footnoteLines.join("\n") !== n.footnoteLines.join("\n"));
       if(titleChanged || contentChanged){
         o._status = "changed";
         n._status = "changed";
@@ -1312,82 +1529,158 @@ function alignSiblings(oldList, newList){
   return res;
 }
 
-function renderFootnotesSection(docInfo, side){
-  const details = document.createElement("details");
-  details.className = "footnotes-section";
-  details.open = false;
+/* ============================================================================
+   FOOTNOTE CROSS-DOCUMENT DIFF (matched by fid first, then by content similarity)
+============================================================================ */
+function buildFootnoteDiffPairs(oldDoc, newDoc){
+  const oldFns = [...(oldDoc?.footnotesById?.entries() || [])].map(([fid, arr])=>({fid, text:(arr[0]?.text||"")}));
+  const newFns = [...(newDoc?.footnotesById?.entries() || [])].map(([fid, arr])=>({fid, text:(arr[0]?.text||"")}));
 
-  const count = (docInfo?.footnotesById?.size) || 0;
-  const summary = document.createElement("summary");
-  summary.textContent = `Footnotes (${count})`;
-  details.appendChild(summary);
+  const pairs = [];
+  const usedOldFid = new Set();
+  const usedNewFid = new Set();
 
-  const list = document.createElement("div");
-  list.className = "fn-list";
+  const newByFid = new Map(newFns.map(f=>[f.fid, f]));
 
-  if(!count){
-    list.innerHTML = `<div class="source-note">(No footnotes found)</div>`;
-    details.appendChild(list);
-    return details;
-  }
+  // Pass 1: exact fid match (works when both docs share the same footnote-id scheme)
+  oldFns.forEach(o=>{
+    if(newByFid.has(o.fid) && !usedNewFid.has(o.fid)){
+      const n = newByFid.get(o.fid);
+      const same = normalize(o.text) === normalize(n.text);
+      pairs.push({old:o, new:n, status: same ? "same" : "changed"});
+      usedOldFid.add(o.fid);
+      usedNewFid.add(o.fid);
+    }
+  });
 
-  // Order by appearance in the doc (pre-order traversal)
-  const order = [];
-  const seen = new Set();
-  (docInfo.flat || []).forEach(n=>{
-    (n.footnotes || []).forEach(fn=>{
-      const fid = fn?.id || "";
-      if(fid && !seen.has(fid)){
-        seen.add(fid);
-        order.push(fid);
-      }
+  // Pass 2: greedy best-content-similarity match for the rest
+  // (handles cases where fid formats differ between old/new exports, e.g. UUID vs "ftn_13")
+  const remOld = oldFns.filter(o=>!usedOldFid.has(o.fid));
+  const remNew = newFns.filter(n=>!usedNewFid.has(n.fid));
+
+  const scored = [];
+  remOld.forEach((o, oi)=>{
+    remNew.forEach((n, ni)=>{
+      const sim = jaccardSimilarity(tokenizeWords(o.text), tokenizeWords(n.text));
+      if(sim > 0.4) scored.push({oi, ni, sim});
     });
   });
+  scored.sort((a,b)=> b.sim - a.sim);
 
-  // Map: fid -> Set(paths where referenced)
-  const refsMap = new Map();
-  (docInfo.footnoteRefs || []).forEach(r=>{
-    if(!r?.fid) return;
-    if(!refsMap.has(r.fid)) refsMap.set(r.fid, new Set());
-    refsMap.get(r.fid).add(r.path || "");
+  const matchedOldIdx = new Set();
+  const matchedNewIdx = new Set();
+  scored.forEach(s=>{
+    if(matchedOldIdx.has(s.oi) || matchedNewIdx.has(s.ni)) return;
+    matchedOldIdx.add(s.oi);
+    matchedNewIdx.add(s.ni);
+    const o = remOld[s.oi];
+    const n = remNew[s.ni];
+    const same = normalize(o.text) === normalize(n.text);
+    pairs.push({old:o, new:n, status: same ? "same" : "changed"});
   });
 
-  order.forEach(fid=>{
-    const defs = docInfo.footnotesById.get(fid) || [];
-    const text = defs[0]?.text || "";
-
-    const item = document.createElement("div");
-    item.className = "fn-item";
-    item.id = `fn-${side}-${safeIdPart(fid)}`;
-    item.innerHTML = `<code>${escapeHtml(fid)}</code> ${escapeHtml(text)}`;
-
-    const refSet = refsMap.get(fid);
-    if(refSet && refSet.size){
-      const paths = [...refSet].filter(Boolean);
-      const show = paths.slice(0,2).map(p=>escapeHtml(p)).join("<br/>");
-      const more = paths.length > 2 ? `<br/><span style="opacity:.9">… +${paths.length-2} more</span>` : "";
-      const meta = document.createElement("div");
-      meta.className = "fn-meta";
-      meta.innerHTML = `<b>Referenced in:</b><br/>${show}${more}`;
-      item.appendChild(meta);
-    }
-    list.appendChild(item);
+  remOld.forEach((o, oi)=>{
+    if(!matchedOldIdx.has(oi)) pairs.push({old:o, new:null, status:"removed"});
+  });
+  remNew.forEach((n, ni)=>{
+    if(!matchedNewIdx.has(ni)) pairs.push({old:null, new:n, status:"added"});
   });
 
-  details.appendChild(list);
-  return details;
+  return pairs;
 }
 
-function setupFootnoteLinking(panelHost, side){
-  // Delegate clicks from inline [fn] markers to the bottom Footnotes section.
+function buildFidIndexMaps(pairs){
+  const oldMap = new Map();
+  const newMap = new Map();
+  pairs.forEach((p, idx)=>{
+    if(p.old) oldMap.set(p.old.fid, idx);
+    if(p.new) newMap.set(p.new.fid, idx);
+  });
+  return {oldMap, newMap};
+}
+
+function buildFootnoteItem(pair, side, idx){
+  const wrap = document.createElement("div");
+  wrap.className = "fn-item";
+  wrap.id = `fn-pair-${idx}-${side}`;
+
+  const mine = side === "old" ? pair.old : pair.new;
+  if(!mine){
+    wrap.style.opacity = ".35";
+    wrap.innerHTML = `<span style="color:var(--muted)">—</span>`;
+    return wrap;
+  }
+
+  const st = pair.status;
+  const badgeCls = (st === "same") ? null : st;
+
+  let bodyHtml;
+  if(st === "changed" && pair.old && pair.new){
+    const diff = inlineTokenDiff(pair.old.text, pair.new.text);
+    bodyHtml = side === "old" ? diff.oldHtml : diff.newHtml;
+  } else {
+    bodyHtml = escapeHtml(mine.text);
+  }
+
+  wrap.innerHTML = `<div style="display:flex; align-items:flex-start; gap:8px;">
+    <code style="flex-shrink:0;">${escapeHtml(mine.fid)}</code>
+    ${badgeCls ? `<span class="badge ${badgeCls}" style="flex-shrink:0;">${badgeCls.toUpperCase()}</span>` : ""}
+    <div style="flex:1;">${bodyHtml}</div>
+  </div>`;
+  return wrap;
+}
+
+function renderFootnotesPaired(oldHost, newHost, pairs){
+  const oldDetails = document.createElement("details");
+  oldDetails.className = "footnotes-section";
+  const newDetails = document.createElement("details");
+  newDetails.className = "footnotes-section";
+
+  const changedCount = pairs.filter(p=>p.status!=="same").length;
+  const label = `Footnotes (${pairs.length})${changedCount ? ` — ${changedCount} changed/added/removed` : ""}`;
+
+  const oldSummary = document.createElement("summary");
+  oldSummary.textContent = label;
+  const newSummary = document.createElement("summary");
+  newSummary.textContent = label;
+
+  oldDetails.appendChild(oldSummary);
+  newDetails.appendChild(newSummary);
+
+  const oldList = document.createElement("div"); oldList.className = "fn-list";
+  const newList = document.createElement("div"); newList.className = "fn-list";
+
+  if(!pairs.length){
+    oldList.innerHTML = `<div class="source-note">(No footnotes found)</div>`;
+    newList.innerHTML = `<div class="source-note">(No footnotes found)</div>`;
+  } else {
+    pairs.forEach((p, idx)=>{
+      oldList.appendChild(buildFootnoteItem(p, "old", idx));
+      newList.appendChild(buildFootnoteItem(p, "new", idx));
+    });
+  }
+
+  oldDetails.appendChild(oldList);
+  newDetails.appendChild(newList);
+
+  oldHost.appendChild(oldDetails);
+  newHost.appendChild(newDetails);
+}
+
+function setupFootnoteLinking(panelHost, side, fidMap){
+  // Delegate clicks from inline [fn] markers to the matching footnote item
+  // in the shared old/new footnote pairing (keyed by pair index, not raw fid,
+  // since fid formats can differ between old/new schema versions).
   panelHost.addEventListener("click", (e)=>{
     const el = e.target;
     const sup = el && el.closest ? el.closest(".fnref") : null;
     if(!sup) return;
     const fid = sup.dataset?.fid || sup.getAttribute?.("data-fid") || sup.title || "";
     if(!fid) return;
+    const idx = fidMap ? fidMap.get(fid) : undefined;
+    if(idx === undefined) return;
 
-    const target = panelHost.querySelector(`#fn-${side}-${safeIdPart(fid)}`);
+    const target = panelHost.querySelector(`#fn-pair-${idx}-${side}`);
     if(target){
       target.scrollIntoView({behavior:"smooth", block:"center"});
       target.classList.add("nav-current");
@@ -1590,6 +1883,13 @@ function renderAlignedTrees(oldDoc, newDoc){
     return header;
   }
 
+  // Global footnotes — matched once up front (by fid, then by content similarity) so
+  // individual node content blocks can show footnote text in place (where it actually
+  // lives in the source XML) using the same diff-aware pairing as the summary panel below.
+  const footnotePairs = buildFootnoteDiffPairs(oldDoc, newDoc);
+  state.footnotePairs = footnotePairs;
+  const {oldMap: oldFidMap, newMap: newFidMap} = buildFidIndexMaps(footnotePairs);
+
   function buildContent(node, side, otherNode){
     const content = document.createElement("div");
     content.className = "content";
@@ -1616,10 +1916,40 @@ function renderAlignedTrees(oldDoc, newDoc){
     }
     content.appendChild(html);
 
-    // Highlight added/removed words inside the STRUCTURE view (so you don't have to click Diff)
+    // Highlight added/removed/changed content precisely, paragraph-by-paragraph
+    // (so a single-word edit only highlights that word, never the whole block).
     try{
-      applyStructureContentHighlights(html, side, node, otherNode);
+      applyParagraphDiffHighlights(html, side, node, otherNode);
     }catch(_e){}
+
+    // Footnotes that are physically defined inside THIS node's content in the source XML
+    // (classic <footnote> elements, or alternate-schema trailing "N) ..." paragraphs that
+    // were excluded from the body diff above) — shown here in place, so nothing looks like
+    // it silently vanished, with the same cross-document diff highlighting as the summary
+    // Footnotes panel at the bottom of the page.
+    if(node.footnotes && node.footnotes.length){
+      const fidMap = side === "old" ? oldFidMap : newFidMap;
+      const fnBlock = document.createElement("div");
+      fnBlock.className = "inline-footnotes";
+      const label = document.createElement("div");
+      label.className = "inline-footnotes-label";
+      label.textContent = node.footnotes.length === 1
+        ? "Footnote defined in this section:"
+        : `Footnotes defined in this section (${node.footnotes.length}):`;
+      fnBlock.appendChild(label);
+      node.footnotes.forEach(fn=>{
+        const idx = fidMap.get(fn.id);
+        if(idx === undefined || !footnotePairs[idx]){
+          const item = document.createElement("div");
+          item.className = "fn-item";
+          item.innerHTML = `<code style="flex-shrink:0;">${escapeHtml(fn.id)}</code><div style="flex:1;">${escapeHtml(fn.text)}</div>`;
+          fnBlock.appendChild(item);
+          return;
+        }
+        fnBlock.appendChild(buildFootnoteItem(footnotePairs[idx], side, idx));
+      });
+      content.appendChild(fnBlock);
+    }
 
     return content;
   }
@@ -1697,12 +2027,13 @@ function renderAlignedTrees(oldDoc, newDoc){
   oldHost.appendChild(oldRoot);
   newHost.appendChild(newRoot);
 
-  // Global footnotes at the end (instead of repeating in every TOC entry)
-  oldHost.appendChild(renderFootnotesSection(oldDoc, "old"));
-  newHost.appendChild(renderFootnotesSection(newDoc, "new"));
+  // Global footnotes at the end — rendered as a single cross-document comparison
+  // (matched by fid where possible, otherwise by content similarity) instead of
+  // two independent, unlinked lists.
+  renderFootnotesPaired(oldHost, newHost, footnotePairs);
 
-  setupFootnoteLinking(oldHost, "old");
-  setupFootnoteLinking(newHost, "new");
+  setupFootnoteLinking(oldHost, "old", oldFidMap);
+  setupFootnoteLinking(newHost, "new", newFidMap);
   setupScrollSync();
 
   updateChangeNavPill();
@@ -2177,12 +2508,34 @@ function inlineDiffMyers(oldText, newText, opts, mode){
   let ai = 0, bi = 0;
   let oldHtml = "", newHtml = "";
 
-  for(const e of edits){
+  for(let k=0; k<edits.length; k++){
+    const e = edits[k];
+
     if(e.op === "equal"){
       oldHtml += escapeHtml(rawA[ai] ?? "");
       newHtml += escapeHtml(rawB[bi] ?? "");
       ai++; bi++;
-    }else if(e.op === "delete"){
+      continue;
+    }
+
+    // Clean 1-for-1 token substitution (a delete immediately followed by an insert):
+    // refine to character level so a token that's mostly the same (e.g. a year off by
+    // one digit) only highlights what actually differs, instead of the whole token.
+    if(e.op === "delete" && useMode !== "char" && k+1 < edits.length && edits[k+1].op === "insert"){
+      const delTok = rawA[ai] ?? "";
+      const addTok = rawB[bi] ?? "";
+      if(!isWs(delTok) && !isWs(addTok) && delTok.length <= 48 && addTok.length <= 48){
+        const cd = charLevelSubDiff(delTok, addTok);
+        if(cd.similar){
+          oldHtml += cd.oldHtml;
+          newHtml += cd.newHtml;
+          ai++; bi++; k++;
+          continue;
+        }
+      }
+    }
+
+    if(e.op === "delete"){
       oldHtml += `<span class="inl-del">${escapeHtml(rawA[ai] ?? "")}</span>`;
       ai++;
     }else if(e.op === "insert"){
@@ -2252,11 +2605,13 @@ function inlineTokenDiff(oldLine, newLine){
       }
 
       if(!delIsWs && !addIsWs && delTok.length <= 48 && addTok.length <= 48){
-        const cd = inlineCharDiff(delTok, addTok);
-        oldHtml += cd.oldHtml;
-        newHtml += cd.newHtml;
-        k++; // skip next token (the add)
-        continue;
+        const cd = charLevelSubDiff(delTok, addTok);
+        if(cd.similar){
+          oldHtml += cd.oldHtml;
+          newHtml += cd.newHtml;
+          k++; // skip next token (the add)
+          continue;
+        }
       }
     }
 
@@ -2271,10 +2626,11 @@ function inlineTokenDiff(oldLine, newLine){
 }
 
 /* ============================================================================
-   STRUCTURE VIEW: INLINE CONTENT HIGHLIGHTING (adds/removals without clicking Diff)
-   - New-only words highlighted green
-   - Old-only words highlighted red
-   - Uses token-level Myers diff (word + punctuation + whitespace tokens)
+   STRUCTURE VIEW: PRECISE PARAGRAPH-LEVEL CONTENT HIGHLIGHTING
+   - Aligns paragraph units (by id when possible, else by text via Myers diff)
+   - Only paragraphs that actually differ get highlighted, and within a changed
+     paragraph, only the differing words/characters are highlighted (never the
+     whole paragraph just because ONE word or citation number changed).
 ============================================================================ */
 function collectTextSpans(container){
   const spans = [];
@@ -2321,6 +2677,78 @@ function mergeRangesWhitespace(ranges, text){
 }
 
 
+function charDiffRanges(oldTok, newTok){
+  // Character-level diff for a single clean token-for-token substitution. Returns
+  // contiguous ranges (relative to each token's own start) covering only the characters
+  // that actually differ — e.g. for "2024" -> "2025" this yields just the final digit,
+  // not the whole token.
+  const a = String(oldTok ?? "").split("");
+  const b = String(newTok ?? "").split("");
+  const edits = myersDiff(a, b);
+
+  let i=0, j=0;
+  const delsChars = [], addsChars = [];
+  edits.forEach(e=>{
+    if(e.op === "equal"){ i++; j++; return; }
+    if(e.op === "delete"){ delsChars.push([i, i+1]); i++; return; }
+    if(e.op === "insert"){ addsChars.push([j, j+1]); j++; return; }
+  });
+
+  function merge(ranges){
+    if(!ranges.length) return [];
+    const out = [ranges[0].slice()];
+    for(let k=1;k<ranges.length;k++){
+      const prev = out[out.length-1];
+      if(ranges[k][0] === prev[1]) prev[1] = ranges[k][1];
+      else out.push(ranges[k].slice());
+    }
+    return out;
+  }
+
+  return {dels: merge(delsChars), adds: merge(addsChars)};
+}
+
+function charLevelSubDiff(oldTok, newTok){
+  // Character-level refinement for a clean "delete this token, insert that token" pair.
+  // Only worth doing when the two tokens are genuinely similar (share most of their
+  // characters) — e.g. "2024" -> "2025" should highlight just the "4"/"5". Two entirely
+  // different words that happen to sit next to each other in the edit script (e.g. "whole"
+  // -> "is") would otherwise get carved into a confusing patchwork of a few matching stray
+  // letters, which reads far worse than simply marking the whole token changed.
+  const a = String(oldTok ?? "");
+  const b = String(newTok ?? "");
+  if(!a.length || !b.length) return {similar: false};
+
+  const ranges = charDiffRanges(a, b);
+  let delChars = 0; ranges.dels.forEach(([s,e])=> delChars += (e - s));
+  let addChars = 0; ranges.adds.forEach(([s,e])=> addChars += (e - s));
+  const oldKeptFrac = 1 - delChars / a.length;
+  const newKeptFrac = 1 - addChars / b.length;
+  const SIMILARITY_THRESHOLD = 0.34; // at least ~1/3 of each token's characters preserved
+  if(oldKeptFrac < SIMILARITY_THRESHOLD || newKeptFrac < SIMILARITY_THRESHOLD){
+    return {similar: false};
+  }
+
+  function buildHtml(text, rs, cls){
+    let html = "", cursor = 0;
+    rs.forEach(([s,e])=>{
+      if(s > cursor) html += escapeHtml(text.slice(cursor, s));
+      html += `<span class="${cls}">${escapeHtml(text.slice(s, e))}</span>`;
+      cursor = e;
+    });
+    if(cursor < text.length) html += escapeHtml(text.slice(cursor));
+    return html;
+  }
+
+  return {
+    similar: true,
+    dels: ranges.dels,
+    adds: ranges.adds,
+    oldHtml: buildHtml(a, ranges.dels, "inl-del"),
+    newHtml: buildHtml(b, ranges.adds, "inl-add"),
+  };
+}
+
 function computeTokenDiffRanges(oldText, newText){
   // NOTE: We diff on *normalized* tokens (whitespace/dash/quote normalized),
   // but compute highlight ranges using the *original* token lengths.
@@ -2335,8 +2763,31 @@ function computeTokenDiffRanges(oldText, newText){
   const adds = [];
   const dels = [];
 
-  edits.forEach(e=>{
-    if(e.op === "equal"){ i++; j++; return; }
+  for(let k=0; k<edits.length; k++){
+    const e = edits[k];
+
+    if(e.op === "equal"){ i++; j++; continue; }
+
+    // Clean 1-for-1 token substitution (a delete immediately followed by an insert):
+    // refine to character level so a token that's mostly the same (e.g. a year off by
+    // one digit) only highlights what actually differs, instead of the whole token.
+    if(e.op === "delete" && k+1 < edits.length && edits[k+1].op === "insert"){
+      const oldTok = oldT.raw[i] || "";
+      const newTok = newT.raw[j] || "";
+      const oldIsWs = /^\s+$/.test(oldTok);
+      const newIsWs = /^\s+$/.test(newTok);
+
+      if(!oldIsWs && !newIsWs && oldTok.length <= 24 && newTok.length <= 24){
+        const cd = charLevelSubDiff(oldTok, newTok);
+        if(cd.similar){
+          const os = oldStarts[i], ns = newStarts[j];
+          cd.dels.forEach(([s,e2])=> dels.push([os+s, os+e2]));
+          cd.adds.forEach(([s,e2])=> adds.push([ns+s, ns+e2]));
+          i++; j++; k++;
+          continue;
+        }
+      }
+    }
 
     if(e.op === "delete"){
       const tok = oldT.raw[i] || "";
@@ -2345,7 +2796,7 @@ function computeTokenDiffRanges(oldText, newText){
         dels.push([s, s + tok.length]);
       }
       i++;
-      return;
+      continue;
     }
 
     if(e.op === "insert"){
@@ -2355,9 +2806,9 @@ function computeTokenDiffRanges(oldText, newText){
         adds.push([s, s + tok.length]);
       }
       j++;
-      return;
+      continue;
     }
-  });
+  }
 
   return {adds, dels};
 }
@@ -2417,134 +2868,114 @@ function highlightAllText(container, className){
   }
 }
 
-function applyStructureContentHighlights(htmlEl, side, node, otherNode){
+function findUnitDom(container, unit, fallbackIdx, tagGuess){
+  // Prefer the exact source element by id (ids are preserved through sanitizeHtml).
+  if(unit && unit.id){
+    const el = container.querySelector('#' + CSS.escape(unit.id));
+    if(el) return el;
+  }
+  return null;
+}
+
+function applyParagraphDiffHighlights(htmlEl, side, node, otherNode){
   if(!htmlEl || !node) return;
   const st = node._status || "same";
   if(st === "same") return;
 
-  // Added / Removed blocks: make them clearly visible immediately
+  const hasOwnContent = !!(node.paragraphUnits && node.paragraphUnits.length);
+
+  // Added / Removed blocks: only highlight if there is real extracted content
+  // (never highlight the "(no HTML content)" placeholder as if it were a change).
   if(st === "added"){
-    if(side === "new") highlightAllText(htmlEl, "hl-add");
+    if(side === "new" && hasOwnContent) highlightAllText(htmlEl, "hl-add");
     return;
   }
   if(st === "removed"){
-    if(side === "old") highlightAllText(htmlEl, "hl-del");
+    if(side === "old" && hasOwnContent) highlightAllText(htmlEl, "hl-del");
     return;
   }
 
-  // Helpers (local to keep file single-page)
-  function escapeRegExp(str){
-    return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  }
-  function cleanLine(line){
-    return String(line || "")
-      .replace(/\u00A0/g, " ")
-      .replace(/\s+/g, " ")
-      .replace(/^[-–—•]\s+/, "") // common bullets
-      .trim();
-  }
-  function isMeaningful(line){
-    const c = cleanLine(line);
-    return c.length >= 10 && /[0-9A-Za-z\u00C0-\u017F]/.test(c);
-  }
-  function findRangesByLine(text, line){
-    const clean = cleanLine(line);
-    if(!isMeaningful(clean)) return [];
-    const pat = escapeRegExp(clean).replace(/ /g, "\\s+");
-    let re;
-    try{ re = new RegExp(pat, "g"); }catch(_e){ return []; }
-    const out = [];
-    let m;
-    while((m = re.exec(text)) !== null){
-      out.push([m.index, m.index + m[0].length]);
-      if(out.length >= 8) break;
-      if(m.index === re.lastIndex) re.lastIndex++;
-    }
-    return out;
-  }
+  if(st !== "changed" || !otherNode) return;
 
-  // Changed: highlight token insertions (new) and deletions (old)
-  if(st === "changed" && otherNode){
-    const thisData = collectTextSpans(htmlEl);
+  const isNewSide = (side === "new");
+  const oldUnits = isNewSide ? (otherNode.paragraphUnits || []) : (node.paragraphUnits || []);
+  const newUnits = isNewSide ? (node.paragraphUnits || []) : (otherNode.paragraphUnits || []);
 
-    const tmp = document.createElement("div");
-    tmp.innerHTML = otherNode.displayHtml || "";
-    const otherData = collectTextSpans(tmp);
+  if(!oldUnits.length && !newUnits.length) return; // nothing to diff (e.g. only the title changed)
 
-    const isNewSide = (side === "new");
+  // Whitespace-only normalization for paragraph ALIGNMENT (case is preserved so a pure
+  // case-only edit — e.g. an acronym change — still counts as a real difference and
+  // gets word-level highlighted, instead of being silently treated as "the same line").
+  const paraKey = (t)=> String(t||"").replace(/\s+/g," ").trim();
+  const oldKeys = oldUnits.map(u => paraKey(u.text));
+  const newKeys = newUnits.map(u => paraKey(u.text));
+  const edits = groupEdits(diffLinesAdaptive(oldKeys, newKeys));
 
-    const oldText = isNewSide ? otherData.text : thisData.text;
-    const newText = isNewSide ? thisData.text : otherData.text;
+  let oi = 0, ni = 0;
 
-    let {adds, dels} = computeTokenDiffRanges(oldText, newText);
+  edits.forEach(g=>{
+    if(g.op === "equal"){ oi++; ni++; return; }
 
-// EXTRA (list-item accuracy for “21 points vs 22 points” style changes):
-// Apply a line-level overlay ONLY when the content looks like a numbered/bulleted list.
-// This avoids the “random big green blocks” problem on normal paragraphs.
-const oldLinesRaw = isNewSide ? (otherNode.textLines || []) : (node.textLines || []);
-const newLinesRaw = isNewSide ? (node.textLines || []) : (otherNode.textLines || []);
-
-function looksLikeListItem(line){
-  const t = String(line || "").trim();
-  return /^[-–—•]\s+/.test(t) || /^\(?\d{1,4}\)?\s*[\)\.°:-]\s+/.test(t);
-}
-function normalizeListLine(line){
-  return normalizeTokenForDiff(cleanLine(line))
-    .replace(/\s+/g," ")
-    .trim()
-    .toLowerCase();
-}
-function isListContext(lines){
-  const meaningful = (lines || []).map(l=>String(l||"")).filter(l=>cleanLine(l));
-  const listCount = meaningful.filter(looksLikeListItem).length;
-  return listCount >= 3 && listCount / Math.max(1, meaningful.length) >= 0.3;
-}
-
-const lineRanges = [];
-const doOverlay = isListContext(oldLinesRaw) || isListContext(newLinesRaw);
-
-if(doOverlay){
-  // Only diff list items, not normal paragraphs.
-  const oldList = oldLinesRaw.filter(looksLikeListItem).map(l=>cleanLine(l)).filter(isMeaningful);
-  const newList = newLinesRaw.filter(looksLikeListItem).map(l=>cleanLine(l)).filter(isMeaningful);
-
-  const oldNorm = oldList.map(normalizeListLine);
-  const newNorm = newList.map(normalizeListLine);
-
-  const lineEdits = myersDiff(oldNorm, newNorm);
-  let i = 0, j = 0;
-
-  lineEdits.forEach(e=>{
-    if(e.op === "equal"){ i++; j++; return; }
-
-    if(e.op === "delete"){
+    if(g.op === "delete"){
       if(!isNewSide){
-        const line = oldList[i] || "";
-        pushAll(lineRanges, findRangesByLine(thisData.text, line));
+        const el = findUnitDom(htmlEl, oldUnits[oi]);
+        if(el) highlightAllText(el, "hl-del");
       }
-      i++;
+      oi++;
       return;
     }
 
-    if(e.op === "insert"){
+    if(g.op === "insert"){
       if(isNewSide){
-        const line = newList[j] || "";
-        pushAll(lineRanges, findRangesByLine(thisData.text, line));
+        const el = findUnitDom(htmlEl, newUnits[ni]);
+        if(el) highlightAllText(el, "hl-add");
       }
-      j++;
+      ni++;
+      return;
+    }
+
+    if(g.op === "replace"){
+      const max = Math.max(g.dels.length, g.ins.length);
+      for(let k=0;k<max;k++){
+        const hasDel = k < g.dels.length;
+        const hasIns = k < g.ins.length;
+
+        if(hasDel && hasIns){
+          // Same paragraph, edited: highlight ONLY the differing tokens.
+          const oldUnit = oldUnits[oi + k];
+          const newUnit = newUnits[ni + k];
+          if(isNewSide){
+            const el = findUnitDom(htmlEl, newUnit);
+            if(el){
+              const {adds} = computeTokenDiffRanges(oldUnit.text, newUnit.text);
+              const {spans} = collectTextSpans(el);
+              applyHighlightRanges(spans, mergeRangesWhitespace(adds, newUnit.text), "hl-add");
+            }
+          } else {
+            const el = findUnitDom(htmlEl, oldUnit);
+            if(el){
+              const {dels} = computeTokenDiffRanges(oldUnit.text, newUnit.text);
+              const {spans} = collectTextSpans(el);
+              applyHighlightRanges(spans, mergeRangesWhitespace(dels, oldUnit.text), "hl-del");
+            }
+          }
+        } else if(hasDel && !hasIns){
+          if(!isNewSide){
+            const el = findUnitDom(htmlEl, oldUnits[oi + k]);
+            if(el) highlightAllText(el, "hl-del");
+          }
+        } else if(hasIns && !hasDel){
+          if(isNewSide){
+            const el = findUnitDom(htmlEl, newUnits[ni + k]);
+            if(el) highlightAllText(el, "hl-add");
+          }
+        }
+      }
+      oi += g.dels.length;
+      ni += g.ins.length;
       return;
     }
   });
-}
-
-    if(isNewSide){
-      const mergedAdds = mergeRangesWhitespace([...(adds||[]), ...lineRanges], newText);
-      applyHighlightRanges(thisData.spans, mergedAdds, "hl-add");
-    } else {
-      const mergedDels = mergeRangesWhitespace([...(dels||[]), ...lineRanges], oldText);
-      applyHighlightRanges(thisData.spans, mergedDels, "hl-del");
-    }
-  }
 }
 
 function renderSplitDiff(oldLines, newLines, options){
@@ -2694,7 +3125,7 @@ function validateDoc(docInfo, label){
   return issues;
 }
 
-function validateComparison(oldDoc, newDoc, matchInfo){
+function validateComparison(oldDoc, newDoc, matchInfo, footnotePairs){
   const issues = [];
   const oldMatch = matchInfo.match;
 
@@ -2720,6 +3151,17 @@ function validateComparison(oldDoc, newDoc, matchInfo){
     const sim = jaccardSimilarity(tokenizeWords(a), tokenizeWords(b));
     if(sim < 0.2){
       issues.push({severity:"warn", code:"LOW_SIMILARITY", message:`Large content change (similarity ~${(sim*100).toFixed(0)}%) in "${o.title}"`, location:"comparison", path:o.path});
+    }
+  });
+
+  // - Footnote-level changes (matched by fid, then content similarity)
+  (footnotePairs || []).forEach(p=>{
+    if(p.status === "removed"){
+      const snippet = (p.old?.text || "").slice(0,80);
+      issues.push({severity:"warn", code:"FOOTNOTE_REMOVED", message:`Footnote removed: "${snippet}${(p.old?.text||"").length>80?"…":""}"`, location:"comparison", path:p.old?.fid || ""});
+    } else if(p.status === "added"){
+      const snippet = (p.new?.text || "").slice(0,80);
+      issues.push({severity:"warn", code:"FOOTNOTE_ADDED", message:`New footnote added: "${snippet}${(p.new?.text||"").length>80?"…":""}"`, location:"comparison", path:p.new?.fid || ""});
     }
   });
 
@@ -2843,7 +3285,7 @@ function downloadText(filename, text){
 function buildReportHtml(){
   const now = new Date().toISOString();
   const summary = $("summaryPill").textContent;
-  const issues = state.issues.map(i=>`${i.severity.toUpperCase()}\\t${i.code}\\t${i.message}\\t${i.location}\\t${i.path || ""}`).join("\\n");
+  const issues = state.issues.map(i=>`${i.severity.toUpperCase()}\t${i.code}\t${i.message}\t${i.location}\t${i.path || ""}`).join("\n");
   const diff = state.lastUnifiedDiff || "";
 
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>XML QA Report</title></head><body style="font-family:Arial,sans-serif;">
@@ -2877,7 +3319,7 @@ function buildUnifiedDiff(oldLines, newLines){
       e.ins.forEach(l=> out.push("+" + l));
     }
   });
-  return out.join("\\n");
+  return out.join("\n");
 }
 
 /* ============================================================================
@@ -2895,8 +3337,10 @@ $("compareBtn").addEventListener("click", ()=>{
     state.oldTree = oldDoc.tree;
     state.newTree = newDoc.tree;
 
-    // Match + statuses
-    const matchInfo = matchDocs(oldDoc.flat, newDoc.flat);
+    // Match + statuses (uses redline "removed_level" metadata, when present, to avoid
+    // mis-matching a genuinely-removed old node to an unrelated new one)
+    const explicitRemovedLevelIds = newDoc.explicitRemovedLevelIds || new Set();
+    const matchInfo = matchDocs(oldDoc.flat, newDoc.flat, explicitRemovedLevelIds);
     state.match = matchInfo.match;
     state.changesCount = computeStatuses(oldDoc, newDoc, matchInfo);
 
@@ -3535,7 +3979,7 @@ function renderGhChecksPane(){
       pushAll(issues, validateDoc(state.oldDoc, "old"));
       pushAll(issues, validateDoc(state.newDoc, "new"));
       const matchInfo = {match: state.match || new Map()};
-      pushAll(issues, validateComparison(state.oldDoc, state.newDoc, matchInfo));
+      pushAll(issues, validateComparison(state.oldDoc, state.newDoc, matchInfo, state.footnotePairs));
     }catch(_e){}
     state.issues = issues;
   }
@@ -3605,12 +4049,13 @@ const ghOpenBtn = $("ghOpenBtn");
 if(ghOpenBtn){
   ghOpenBtn.addEventListener("click", ()=>{
     // Compute issues up-front so the badge is ready
-    state.issues = [];
+    const issues = [];
     try{
-      state.pushAll(issues, validateDoc(state.oldDoc, "old"));
-      state.pushAll(issues, validateDoc(state.newDoc, "new"));
-      pushAll(state.issues, validateComparison(state.oldDoc, state.newDoc, {match: state.match || new Map()}));
+      pushAll(issues, validateDoc(state.oldDoc, "old"));
+      pushAll(issues, validateDoc(state.newDoc, "new"));
+      pushAll(issues, validateComparison(state.oldDoc, state.newDoc, {match: state.match || new Map()}, state.footnotePairs));
     }catch(_e){}
+    state.issues = issues;
     // Reset render flags so it always reflects latest compare
     ghState.rendered = {xml:false, content:false, checks:false};
     setGhOpen(true);
